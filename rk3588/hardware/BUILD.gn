@@ -1,0 +1,30 @@
+# Copyright (C) 2021 HiHope Open Source Organization .
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import("//build/ohos.gni")
+
+group("hardware_group") {
+  deps = [
+    "//device/soc/rockchip/rk3588/hardware/gpu:gpu",
+    "//device/soc/rockchip/rk3588/hardware/mpp:mpp",
+    "//device/soc/rockchip/rk3588/hardware/rga:rga",
+    "//device/soc/rockchip/rk3588/hardware/wifi:ap6xxx",
+    "//device/soc/rockchip/rk3588/hardware/display:display_buffer_model",
+    "//device/soc/rockchip/rk3588/hardware/display:display_composer_model",
+    "//device/soc/rockchip/rk3588/hardware/codec:codec_oem_interface",
+    "//device/soc/rockchip/rk3588/hardware/omx_il:lib_omx",
+    "//device/soc/rockchip/rk3588/hardware/nnrt:nnrt_entry",
+    "//device/soc/rockchip/rk3588/hardware/npu:npu",
+    "//device/soc/rockchip/rk3588/hardware/isp-linux-6.6:isp",
+  ]
+}
