@@ -15,7 +15,11 @@
 
 #include "hdi_drm_composition.h"
 #include <cerrno>
+#include <poll.h>
+#include "display_buffer_vdi_impl.h"
 #include "hdi_drm_layer.h"
+#include "im2d.h"
+#include "rga.h"
 
 namespace OHOS {
 namespace HDI {
@@ -26,6 +30,88 @@ HdiDrmComposition::HdiDrmComposition(const std::shared_ptr<DrmConnector> &connec
     : mDrmDevice(drmDevice), mConnector(connector), mCrtc(crtc)
 {
     DISPLAY_LOGD();
+}
+
+HdiDrmComposition::~HdiDrmComposition()
+{
+    ReleaseRotatedBuffers();
+}
+
+static int ConvertOhosFmtToRga(int32_t fmt)
+{
+    switch (fmt) {
+        case PIXEL_FMT_RGBA_8888:
+            return RK_FORMAT_RGBA_8888;
+        case PIXEL_FMT_RGBX_8888:
+            return RK_FORMAT_RGBX_8888;
+        case PIXEL_FMT_BGRA_8888:
+            return RK_FORMAT_BGRA_8888;
+        case PIXEL_FMT_BGRX_8888:
+            return RK_FORMAT_BGRX_8888;
+        default:
+            return RK_FORMAT_RGBA_8888;
+    }
+}
+
+void HdiDrmComposition::ReleaseRotatedBuffers()
+{
+    if (mRotSlots.empty()) {
+        return;
+    }
+    auto hdiImpl = std::make_shared<DisplayBufferVdiImpl>();
+    for (auto &slot : mRotSlots) {
+        slot.gemBuf.reset();
+        slot.layerBuf.reset();
+        if (slot.handle != nullptr) {
+            hdiImpl->FreeMem(*slot.handle);
+            slot.handle = nullptr;
+        }
+    }
+    mRotSlots.clear();
+    mRotW = 0;
+    mRotH = 0;
+    mRotFmt = 0;
+    mRotIdx = 0;
+}
+
+int32_t HdiDrmComposition::EnsureRotatedBuffers(int32_t panelW, int32_t panelH, int32_t pixelFormat)
+{
+    if (!mRotSlots.empty() && mRotW == panelW && mRotH == panelH && mRotFmt == pixelFormat) {
+        return DISPLAY_SUCCESS;
+    }
+    ReleaseRotatedBuffers();
+    constexpr uint32_t ROT_RING_SIZE = 3;
+    auto hdiImpl = std::make_shared<DisplayBufferVdiImpl>();
+    const OHOS::HDI::Display::Buffer::V1_0::AllocInfo info = {
+        .width = static_cast<uint32_t>(panelW),
+        .height = static_cast<uint32_t>(panelH),
+        .usage = HBM_USE_MEM_DMA,
+        .format = static_cast<uint32_t>(pixelFormat),
+    };
+    int drmFd = mDrmDevice->GetDrmFd();
+    mRotSlots.resize(ROT_RING_SIZE);
+    for (uint32_t i = 0; i < ROT_RING_SIZE; i++) {
+        int32_t ret = hdiImpl->AllocMem(info, mRotSlots[i].handle);
+        if (ret != DISPLAY_SUCCESS || mRotSlots[i].handle == nullptr) {
+            DISPLAY_LOGE("RGA rot AllocMem failed slot %{public}u ret %{public}d", i, ret);
+            ReleaseRotatedBuffers();
+            return DISPLAY_FAILURE;
+        }
+        mRotSlots[i].layerBuf = std::make_unique<HdiLayerBuffer>(*mRotSlots[i].handle);
+        mRotSlots[i].gemBuf = std::make_unique<DrmGemBuffer>(drmFd, *mRotSlots[i].layerBuf);
+        if (!mRotSlots[i].gemBuf->IsValid()) {
+            DISPLAY_LOGE("RGA rot DrmGemBuffer invalid slot %{public}u", i);
+            ReleaseRotatedBuffers();
+            return DISPLAY_FAILURE;
+        }
+    }
+    mRotW = panelW;
+    mRotH = panelH;
+    mRotFmt = pixelFormat;
+    mRotIdx = 0;
+    DISPLAY_LOGI("Allocated %{public}u RGA rotated scanout buffers %{public}dx%{public}d fmt=%{public}d",
+        ROT_RING_SIZE, panelW, panelH, pixelFormat);
+    return DISPLAY_SUCCESS;
 }
 
 int32_t HdiDrmComposition::Init()
@@ -129,20 +215,61 @@ int32_t HdiDrmComposition::ApplyPlane(HdiDrmLayer &layer,
     int32_t bufferH = layerBuffer->GetHeight();
 
     DISPLAY_LOGD();
-    if (propId != 0) {
-        DISPLAY_LOGE("set the fence in prop");
-        if (fenceFd >= 0) {
-            ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), propId, fenceFd);
-            DISPLAY_LOGD("plane id %{public}d, name %{public}s propId %{public}d, fenceFd %{public}d",
-                drmPlane.GetId(), drmPlane.GetName(), propId, fenceFd);
-            DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set IN_FENCE_FD failed"));
+    int32_t commitW = bufferW;
+    int32_t commitH = bufferH;
+    uint32_t commitFbId = 0;
+    bool useRgaRotate = false;
+
+    DrmMode activeMode;
+    if (mConnector->GetModeFromId(mCrtc->GetActiveModeId(), activeMode) == DISPLAY_SUCCESS &&
+        activeMode.GetModeInfoPtr() != nullptr) {
+        int32_t panelW = static_cast<int32_t>(activeMode.GetModeInfoPtr()->hdisplay);
+        int32_t panelH = static_cast<int32_t>(activeMode.GetModeInfoPtr()->vdisplay);
+        if (panelW < panelH && bufferW == panelH && bufferH == panelW) {
+            if (fenceFd >= 0) {
+                struct pollfd pfd = { fenceFd, POLLIN, 0 };
+                (void)poll(&pfd, 1, 1000);
+            }
+            if (EnsureRotatedBuffers(panelW, panelH, layerBuffer->GetFormat()) == DISPLAY_SUCCESS) {
+                auto &slot = mRotSlots[mRotIdx];
+                mRotIdx = (mRotIdx + 1) % static_cast<uint32_t>(mRotSlots.size());
+                int rgaFmt = ConvertOhosFmtToRga(layerBuffer->GetFormat());
+                int srcWStride = layerBuffer->GetStride() / 4;
+                int dstWStride = slot.layerBuf->GetStride() / 4;
+                rga_buffer_t srcImg = wrapbuffer_fd_t(
+                    layerBuffer->GetFb(), bufferW, bufferH, srcWStride, bufferH, rgaFmt);
+                rga_buffer_t dstImg = wrapbuffer_fd_t(
+                    slot.layerBuf->GetFb(), panelW, panelH, dstWStride, panelH, rgaFmt);
+                IM_STATUS st = imrotate(srcImg, dstImg, IM_HAL_TRANSFORM_ROT_90);
+                if (st == IM_STATUS_SUCCESS) {
+                    commitW = panelW;
+                    commitH = panelH;
+                    commitFbId = slot.gemBuf->GetFbId();
+                    useRgaRotate = true;
+                } else {
+                    DISPLAY_LOGE("RGA imrotate 90 failed status=%{public}d", static_cast<int>(st));
+                }
+            }
         }
     }
 
-    ret = SetCrtcProperty(drmPlane, pset, bufferW, bufferH);
+    if (!useRgaRotate) {
+        if (propId != 0) {
+            if (fenceFd >= 0) {
+                ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), propId, fenceFd);
+                DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set IN_FENCE_FD failed"));
+            }
+        }
+        DrmGemBuffer *gemBuffer = layer.GetGemBuffer();
+        DISPLAY_CHK_RETURN((gemBuffer == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("current gemBuffer is nullptr"));
+        DISPLAY_CHK_RETURN((!gemBuffer->IsValid()), DISPLAY_FAILURE, DISPLAY_LOGE("the DrmGemBuffer is invalid"));
+        commitFbId = gemBuffer->GetFbId();
+    }
+
+    ret = SetCrtcProperty(drmPlane, pset, commitW, commitH);
     DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Crtc fialed errno : %{public}d", errno));
 
-    ret = SetSrcProperty(drmPlane, pset, bufferW, bufferH);
+    ret = SetSrcProperty(drmPlane, pset, commitW, commitH);
     DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Src fialed errno : %{public}d", errno));
 
     ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropZposId(), layer.GetZorder());
@@ -151,12 +278,9 @@ int32_t HdiDrmComposition::ApplyPlane(HdiDrmLayer &layer,
     DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set the zpos fialed errno : %{public}d", errno));
 
     // set fb id
-    DrmGemBuffer *gemBuffer = layer.GetGemBuffer();
-    DISPLAY_CHK_RETURN((gemBuffer == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("current gemBuffer is nullptr"));
-    DISPLAY_CHK_RETURN((!gemBuffer->IsValid()), DISPLAY_FAILURE, DISPLAY_LOGE("the DrmGemBuffer is invalid"));
-    ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropFbId(), gemBuffer->GetFbId());
+    ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropFbId(), commitFbId);
     DISPLAY_LOGD("set the fb planeid %{public}d, propId %{public}d, fbId %{public}d",
-        drmPlane.GetId(), drmPlane.GetPropFbId(), gemBuffer->GetFbId());
+        drmPlane.GetId(), drmPlane.GetPropFbId(), commitFbId);
     DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set fb id fialed errno : %{public}d", errno));
 
     // set crtc id

@@ -49,7 +49,7 @@ public:
     HdiDrmComposition(const std::shared_ptr<DrmConnector> &connector,
                                       const std::shared_ptr<DrmCrtc> &crtc,
                                       const std::shared_ptr<DrmDevice> &drmDevice);
-    ~HdiDrmComposition() override {}
+    ~HdiDrmComposition() override;
     int32_t Init() override;
     int32_t SetLayers(std::vector<HdiLayer *> &layers, HdiLayer &clientLayer) override;
     int32_t Apply(bool modeSet) override;
@@ -67,6 +67,18 @@ private:
     std::vector<std::shared_ptr<DrmPlane>> mPrimPlanes;
     std::vector<std::shared_ptr<DrmPlane>> mOverlayPlanes;
     std::vector<std::shared_ptr<DrmPlane>> mPlanes;
+    struct RotatedSlot {
+        BufferHandle *handle = nullptr;
+        std::unique_ptr<HdiLayerBuffer> layerBuf;
+        std::unique_ptr<DrmGemBuffer> gemBuf;
+    };
+    int32_t EnsureRotatedBuffers(int32_t panelW, int32_t panelH, int32_t pixelFormat);
+    void ReleaseRotatedBuffers();
+    std::vector<RotatedSlot> mRotSlots;
+    int32_t mRotW = 0;
+    int32_t mRotH = 0;
+    int32_t mRotFmt = 0;
+    uint32_t mRotIdx = 0;
 };
 } // OHOS
 } // HDI

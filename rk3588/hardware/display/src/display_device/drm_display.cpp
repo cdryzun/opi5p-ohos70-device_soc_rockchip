@@ -73,15 +73,47 @@ int32_t DrmDisplay::Init()
     return DISPLAY_SUCCESS;
 }
 
+static bool NeedPortraitMipiRotate(const std::shared_ptr<DrmConnector> &connector,
+    const std::shared_ptr<DrmCrtc> &crtc)
+{
+    DisplayCapability cap {};
+    connector->GetDisplayCap(cap);
+    if (cap.type != DISP_INTF_MIPI) {
+        return false;
+    }
+    DrmMode mode;
+    int32_t modeId = crtc->GetActiveModeId();
+    if (modeId == INVALID_MODE_ID) {
+        modeId = connector->GetPreferenceId();
+    }
+    if (modeId == INVALID_MODE_ID) {
+        modeId = 0;
+    }
+    if (connector->GetModeFromId(modeId, mode) != DISPLAY_SUCCESS || mode.GetModeInfoPtr() == nullptr) {
+        return false;
+    }
+    return mode.GetModeInfoPtr()->hdisplay < mode.GetModeInfoPtr()->vdisplay;
+}
+
 int32_t DrmDisplay::GetDisplayCapability(DisplayCapability *info)
 {
     mConnector->GetDisplayCap(*info);
+    if (NeedPortraitMipiRotate(mConnector, mCrtc)) {
+        std::swap(info->phyWidth, info->phyHeight);
+    }
     return DISPLAY_SUCCESS;
 }
 
 int32_t DrmDisplay::GetDisplaySupportedModes(uint32_t *num, DisplayModeInfo *modes)
 {
     mConnector->GetDisplaySupportedModes(num, modes);
+    if (modes != nullptr && num != nullptr && NeedPortraitMipiRotate(mConnector, mCrtc)) {
+        for (uint32_t i = 0; i < *num; i++) {
+            if (modes[i].width < modes[i].height) {
+                std::swap(modes[i].width, modes[i].height);
+            }
+        }
+    }
     return DISPLAY_SUCCESS;
 }
 
@@ -208,7 +240,14 @@ int32_t DrmDisplay::WaitForVBlank(uint64_t *ns)
 #endif
     DISPLAY_CHK_RETURN((ns == nullptr), DISPLAY_NULL_PTR, DISPLAY_LOGE("in ns is nullptr"));
 #ifdef DRM_VBLANK
-	ret = drmWaitVBlank(mDrmDevice->GetDrmFd(), &vbl);
+    uint32_t pipe = mCrtc->GetPipe();
+    if (pipe == 1) {
+        vbl.request.type = drmVBlankSeqType((int)(vbl.request.type) | (int)DRM_VBLANK_SECONDARY);
+    } else if (pipe > 1) {
+        vbl.request.type = drmVBlankSeqType((int)(vbl.request.type) |
+            ((int)(pipe << DRM_VBLANK_HIGH_CRTC_SHIFT) & (int)DRM_VBLANK_HIGH_CRTC_MASK));
+    }
+    ret = drmWaitVBlank(mDrmDevice->GetDrmFd(), &vbl);
     DISPLAY_CHK_RETURN((ret != 0), DISPLAY_FAILURE, DISPLAY_LOGE("wait vblank failed errno %{public}d", errno));
     *ns = static_cast<uint64_t>(vbl.reply.tval_sec * nPerS + vbl.reply.tval_usec * nPerUS);
 #else
